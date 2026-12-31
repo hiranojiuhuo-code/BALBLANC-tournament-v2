@@ -1,7 +1,7 @@
 'use client';
 
 import type { Data, SavePayload } from './types';
-import { snapshot } from './logic';
+import { normalizePayload, snapshot } from './logic';
 import { sha256hex } from './crypto';
 
 /*
@@ -14,8 +14,24 @@ import { sha256hex } from './crypto';
  */
 
 export type SyncStatus = 'off' | 'connecting' | 'online' | 'offline' | 'error';
-// pass は合言葉で参加したときだけ入る。端末内での表示用で、サーバーには送らない
-export interface SyncConfig { dbUrl: string; room: string; pass?: string }
+/*
+ * 編集と閲覧の権限の分け方。
+ *
+ * 編集する端末は「編集用の部屋」を読み書きし、変更のたびに同じ内容を
+ * 「閲覧用の部屋」へ写す。閲覧する端末が知るのは閲覧用の部屋だけで、
+ * そこから編集用の部屋の場所を割り出すことはできない。
+ * 画面のボタンを隠すだけの制限ではないので、閲覧側から大会データは変えられない。
+ */
+export type SyncRole = 'edit' | 'view';
+export interface SyncConfig {
+  dbUrl: string;
+  room: string;
+  // pass / viewPass は合言葉を入れた端末での表示用。サーバーには送らない
+  pass?: string;
+  role?: SyncRole; // 省略時は edit（以前の版で保存された設定）
+  viewRoom?: string; // 編集する端末だけが持つ。閲覧用の写しの置き場所
+  viewPass?: string;
+}
 
 const LS_SYNC = 'tennis_sync_v1';
 const FLUSH_DELAY = 250;
@@ -63,6 +79,12 @@ export async function roomFromPass(pass: string): Promise<string> {
   return 'p' + h.slice(0, 40);
 }
 
+// 閲覧用の部屋。編集用とは混ぜる文字を変え、一方からもう一方を推測できないようにする
+export async function viewRoomFromPass(pass: string): Promise<string> {
+  const h = await sha256hex('balblanc-view-v1:' + normalizePass(pass));
+  return 'v' + h.slice(0, 40);
+}
+
 // 参加する前に、その部屋にもうデータがあるかを確かめる（手元のデータを黙って置き換えないため）
 export async function peekRoom(c: SyncConfig): Promise<{ teams: number; matches: number } | null> {
   const res = await fetch(roomUrl(c), { cache: 'no-store' });
@@ -88,7 +110,15 @@ function roomUrl(c: SyncConfig): string {
  * rev は作り直しで1に戻るため、rev だけで比べると他の端末が
  * 「自分の書き込みのこだま」と誤判定して更新を無視し続けてしまう。
  */
-interface RoomDoc { rev: number; epoch?: string; updatedAt: number; by: string; payload: SavePayload }
+interface RoomDoc {
+  rev: number;
+  epoch?: string;
+  updatedAt: number;
+  by: string;
+  payload: SavePayload;
+  // 閲覧用の部屋。編集用の部屋にだけ書く。''は「閲覧用を止めた」、無しは「以前の版が書いた＝不明」
+  viewRoom?: string;
+}
 
 const newEpoch = () => Math.random().toString(36).slice(2, 10);
 
@@ -96,6 +126,7 @@ interface Hooks {
   getLocal: () => Data;
   adopt: (p: SavePayload) => void;
   onStatus: (s: SyncStatus, msg?: string) => void;
+  onView: (room: string) => void; // 閲覧用の部屋が決まった/変わった/止まった
 }
 
 /* ---------------- モジュール内の状態 ---------------- */
@@ -112,14 +143,23 @@ let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let watchTimer: ReturnType<typeof setInterval> | null = null;
 let lastEventAt = 0; // ストリームから最後に何か届いた時刻
 let wakeBound = false;
+let session = 0; // 接続し直すたびに増やす。前の部屋あての処理が次の部屋に混ざるのを防ぐ
+let viewRoom = '';
+let lastDoc: RoomDoc | null = null; // 編集用の部屋の、手元で確認できている最新
+let mirroring = false;
+let mirroredKey = ''; // 閲覧用に写し終えた版
 const deviceId = Math.random().toString(36).slice(2, 10);
 
 function setStatus(s: SyncStatus, msg?: string) {
   hooks?.onStatus(s, msg);
 }
 
-async function getDoc(): Promise<{ etag: string; doc: RoomDoc | null }> {
-  const res = await fetch(roomUrl(cfg!), {
+const isViewer = () => cfg?.role === 'view';
+
+const VIEW_MISSING = '閲覧用の共有が見つかりません。運営が共有を終了したか、合言葉を変更した可能性があります';
+
+async function getDoc(c: SyncConfig = cfg!): Promise<{ etag: string; doc: RoomDoc | null }> {
+  const res = await fetch(roomUrl(c), {
     headers: { 'X-Firebase-ETag': 'true' },
     cache: 'no-store',
   });
@@ -130,26 +170,76 @@ async function getDoc(): Promise<{ etag: string; doc: RoomDoc | null }> {
   return { etag, doc };
 }
 
-async function putDoc(body: RoomDoc, etag: string): Promise<boolean> {
+async function putDoc(body: RoomDoc, etag: string, c: SyncConfig = cfg!): Promise<boolean> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (etagSupported && etag) headers['if-match'] = etag;
-  const res = await fetch(roomUrl(cfg!), { method: 'PUT', headers, body: JSON.stringify(body) });
+  const res = await fetch(roomUrl(c), { method: 'PUT', headers, body: JSON.stringify(body) });
   if (res.ok) return true;
   if (res.status === 412) return false; // 競合。取り直してやり直す
   throw new Error(`PUT ${res.status}`);
 }
 
+// サーバーの最新を手元に取り込む
+function take(doc: RoomDoc) {
+  localRev = doc.rev ?? 0;
+  localEpoch = doc.epoch;
+  if (!isViewer()) {
+    lastDoc = doc;
+    if (doc.viewRoom !== undefined && doc.viewRoom !== viewRoom) {
+      viewRoom = doc.viewRoom;
+      hooks?.onView(viewRoom);
+    }
+  }
+  hooks?.adopt(doc.payload);
+}
+
+/*
+ * 閲覧用の部屋へ最新を写す。写しは編集する端末のどれかが行えばよい。
+ * 書いた端末が写す前に閉じられることもあるので、見張り(watchdog)からも呼び、
+ * 別の端末が気づいて埋める。遅れて届いた古い版で新しい写しを巻き戻さない。
+ */
+async function mirror(): Promise<void> {
+  if (!cfg || isViewer() || mirroring) return;
+  const my = session;
+  mirroring = true;
+  try {
+    for (let i = 0; i < 6; i++) {
+      if (my !== session || !cfg || !viewRoom || !lastDoc) return;
+      const d = lastDoc;
+      const key = `${viewRoom}|${d.epoch}|${d.rev}`;
+      if (key === mirroredKey) return;
+      const target: SyncConfig = { dbUrl: cfg.dbUrl, room: viewRoom };
+      const { etag, doc: cur } = await getDoc(target);
+      if (my !== session) return;
+      const ahead = !!cur?.payload && cur.epoch === d.epoch && cur.rev >= d.rev;
+      // 編集用の部屋を割り出せる情報は写しに入れない
+      const copy: RoomDoc = {
+        rev: d.rev, epoch: d.epoch, updatedAt: d.updatedAt, by: d.by, payload: d.payload,
+      };
+      if (ahead || (await putDoc(copy, etag, target))) {
+        if (my === session) mirroredKey = key;
+      }
+    }
+  } catch {
+    /* 電波が戻ったとき、または次の見張りで写す */
+  } finally {
+    if (my === session) mirroring = false;
+  }
+}
+
 // 未送信の操作を、サーバの最新状態の上に載せ直してから書き込む
 async function flush(): Promise<void> {
-  if (!cfg || !hooks || flushing || pending.length === 0) return;
+  if (!cfg || !hooks || isViewer() || flushing || pending.length === 0) return;
+  const my = session;
   flushing = true;
   const fns = pending.splice(0);
   try {
     for (let attempt = 0; attempt < 6; attempt++) {
       const { etag, doc } = await getDoc();
+      if (my !== session) return;
       const local = hooks.getLocal();
       const base: Data = doc?.payload
-        ? ({ ...structuredClone(doc.payload), ai: local.ai } as Data)
+        ? ({ ...normalizePayload(structuredClone(doc.payload)), ai: local.ai } as Data) // Firebaseは空の配列を落とす
         : structuredClone(local);
       fns.forEach((f) => f(base));
       const body: RoomDoc = {
@@ -158,25 +248,28 @@ async function flush(): Promise<void> {
         updatedAt: Date.now(),
         by: deviceId,
         payload: snapshot(base),
+        viewRoom: doc?.viewRoom ?? viewRoom,
       };
-      if (await putDoc(body, etag)) {
-        localRev = body.rev;
-        localEpoch = body.epoch;
-        hooks.adopt(body.payload);
+      const ok = await putDoc(body, etag);
+      if (my !== session) return;
+      if (ok) {
+        take(body);
         setStatus('online');
         flushing = false;
         if (pending.length) schedule();
+        void mirror();
         return;
       }
     }
     throw new Error('競合が続いたため中断しました');
   } catch (e) {
+    if (my !== session) return;
     pending.unshift(...fns); // 失われないよう戻して後で再試行
     setStatus('offline', e instanceof Error ? e.message : String(e));
     if (retryTimer) clearTimeout(retryTimer);
     retryTimer = setTimeout(() => { retryTimer = null; void flush(); }, RETRY_DELAY);
   } finally {
-    flushing = false;
+    if (my === session) flushing = false;
   }
 }
 
@@ -193,7 +286,10 @@ function onEvent(ev: MessageEvent) {
   } catch {
     return;
   }
-  if (msg.data == null) return;
+  if (msg.data == null) {
+    if (isViewer() && msg.path === '/') setStatus('error', VIEW_MISSING);
+    return;
+  }
   // 未送信の操作がある間は採用しない（このあとの flush が最新の上に載せ直す）
   if (pending.length > 0 || flushing) return;
   if (msg.path === '/') {
@@ -202,9 +298,8 @@ function onEvent(ev: MessageEvent) {
     // 部屋が作り直されていれば rev が戻っていても必ず採用する
     const recreated = doc.epoch !== localEpoch;
     if (!recreated && doc.rev <= localRev) return; // 自分の書き込みのエコーは無視
-    localRev = doc.rev;
-    localEpoch = doc.epoch;
-    hooks.adopt(doc.payload);
+    take(doc);
+    if (isViewer()) setStatus('online');
   } else {
     void refresh();
   }
@@ -212,13 +307,15 @@ function onEvent(ev: MessageEvent) {
 
 async function refresh() {
   if (!cfg || !hooks) return;
+  const my = session;
   try {
     const { doc } = await getDoc();
+    if (my !== session) return;
+    if (!doc?.payload && isViewer()) setStatus('error', VIEW_MISSING);
     if (!doc?.payload || pending.length > 0 || flushing) return;
     if (doc.epoch === localEpoch && doc.rev <= localRev) return;
-    localRev = doc.rev;
-    localEpoch = doc.epoch;
-    hooks.adopt(doc.payload);
+    take(doc);
+    if (isViewer()) setStatus('online');
   } catch { /* 次のイベントで拾う */ }
 }
 
@@ -250,6 +347,7 @@ function streamDead(): boolean {
 function watchdog() {
   if (!cfg) return;
   if (streamDead()) connect();
+  void mirror();
 }
 
 // 端末が起きた/電波が戻った時は、待たずにその場で追いつく
@@ -258,6 +356,7 @@ function wake() {
   if (streamDead()) connect();
   else void refresh();
   void flush();
+  void mirror();
 }
 
 function bindWake() {
@@ -272,34 +371,48 @@ function bindWake() {
 
 /* ---------------- 公開API ---------------- */
 
-// 部屋に接続する。部屋が空なら手元のデータで作り、データがあればそれを採用する
+// 部屋に接続する。部屋が空なら手元のデータで作り、データがあればそれを採用する。
+// 閲覧用で参加したときは読むだけで、部屋が無くても作らない
 export async function startSync(c: SyncConfig, h: Hooks): Promise<void> {
   stopSync();
+  const my = session;
   cfg = c;
   hooks = h;
-  localRev = 0;
   etagSupported = true;
+  viewRoom = c.role === 'view' ? '' : c.viewRoom ?? '';
   setStatus('connecting');
   try {
     const { etag, doc } = await getDoc();
+    if (my !== session) return;
     if (doc?.payload) {
-      localRev = doc.rev ?? 0;
-      localEpoch = doc.epoch;
-      h.adopt(doc.payload);
+      take(doc);
+    } else if (c.role === 'view') {
+      setStatus('error', VIEW_MISSING); // 共有が再開されたら拾えるよう、接続は続ける
     } else {
-      const epoch = newEpoch();
-      const body: RoomDoc = { rev: 1, epoch, updatedAt: Date.now(), by: deviceId, payload: snapshot(h.getLocal()) };
-      if (await putDoc(body, etag)) { localRev = 1; localEpoch = epoch; }
+      const body: RoomDoc = {
+        rev: 1, epoch: newEpoch(), updatedAt: Date.now(), by: deviceId,
+        payload: snapshot(h.getLocal()), viewRoom,
+      };
+      const ok = await putDoc(body, etag);
+      if (my !== session) return;
+      if (ok) { localRev = 1; localEpoch = body.epoch; lastDoc = body; }
     }
-    connect();
-    bindWake();
-    watchTimer = setInterval(watchdog, WATCH_INTERVAL);
   } catch (e) {
-    setStatus('error', e instanceof Error ? e.message : String(e));
+    if (my !== session) return;
+    // 圏外で開いただけなら、つながり次第追いつけるよう接続の見張りは始めておく
+    if (!(e instanceof TypeError)) {
+      setStatus('error', e instanceof Error ? e.message : String(e));
+      return;
+    }
   }
+  connect();
+  bindWake();
+  watchTimer = setInterval(watchdog, WATCH_INTERVAL);
+  void mirror();
 }
 
 export function stopSync(): void {
+  session++;
   if (es) { es.close(); es = null; }
   if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
   if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
@@ -310,6 +423,45 @@ export function stopSync(): void {
   flushing = false;
   localRev = 0;
   localEpoch = undefined;
+  viewRoom = '';
+  lastDoc = null;
+  mirroring = false;
+  mirroredKey = '';
+}
+
+/*
+ * 閲覧用の部屋を決める（''で停止）。編集用の部屋に記録するので、
+ * 編集する端末すべてが同じ閲覧用の部屋へ写すようになる。
+ * 前の閲覧用の部屋は消す。前の合言葉やリンクでは、以後の進行は見られない。
+ */
+export async function setViewRoom(next: string): Promise<void> {
+  if (!cfg || !hooks || isViewer()) throw new Error('同期していません');
+  const my = session;
+  const c = cfg;
+  const gone = () => { if (my !== session) throw new Error('同期が止まりました'); };
+  let old = '';
+  let done = false;
+  for (let i = 0; i < 6 && !done; i++) {
+    const { etag, doc } = await getDoc(c);
+    gone();
+    if (!doc?.payload) throw new Error('部屋が見つかりません');
+    old = doc.viewRoom ?? viewRoom;
+    const body: RoomDoc = { ...doc, rev: doc.rev + 1, updatedAt: Date.now(), by: deviceId, viewRoom: next };
+    done = await putDoc(body, etag, c);
+    gone();
+    if (!done) continue;
+    viewRoom = next;
+    hooks?.onView(next);
+    // 未送信の操作があるときは、このあとの flush が最新に載せ直して取り込む
+    if (pending.length === 0 && !flushing) take(body);
+  }
+  if (!done) throw new Error('他の端末の操作と重なりました。もう一度お試しください');
+  await mirror();
+  if (old && old !== next) {
+    // 写しを消すだけなので、失敗しても編集用のデータには影響しない
+    const res = await fetch(roomUrl({ dbUrl: c.dbUrl, room: old }), { method: 'DELETE' }).catch(() => null);
+    if (!res?.ok) throw new Error('設定は変わりましたが、前の閲覧用データを消せませんでした');
+  }
 }
 
 export function isSyncActive(): boolean {
@@ -317,7 +469,7 @@ export function isSyncActive(): boolean {
 }
 
 export function pushMutation(fn: (d: Data) => void): void {
-  if (!cfg) return;
+  if (!cfg || isViewer()) return;
   pending.push(fn);
   schedule();
 }
@@ -336,11 +488,25 @@ export function joinLink(c: SyncConfig): string {
   return `${base}#${new URLSearchParams({ s: c.dbUrl, room: c.room }).toString()}`;
 }
 
+/*
+ * 閲覧用のリンク。編集用と項目名を変えてあるのは、更新前のアプリで開かれたときに
+ * 編集する端末として参加してしまわないようにするため（その場合は何も起きない）。
+ */
+export function viewLink(c: { dbUrl: string; room: string }): string {
+  const base = location.origin + location.pathname.replace(/settings\/?$/, '');
+  return `${base}#${new URLSearchParams({ v: c.room, db: c.dbUrl }).toString()}`;
+}
+
 export function parseJoinHash(hash: string): SyncConfig | null {
   const body = hash.replace(/^#/, '');
   if (!body) return null;
 
   const q = new URLSearchParams(body);
+  const v = q.get('v'), db = q.get('db');
+  if (v && db) {
+    const dbUrl = normalizeDbUrl(db);
+    return dbUrl ? { dbUrl, room: v, role: 'view' } : null;
+  }
   const s = q.get('s'), room = q.get('room');
   if (s && room) {
     const dbUrl = normalizeDbUrl(s);

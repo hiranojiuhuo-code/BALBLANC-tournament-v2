@@ -45,6 +45,8 @@ interface StoreState {
   syncStatus: SyncStatus;
   syncRoom: string;
   syncMsg: string;
+  readOnly: boolean; // 閲覧用で参加している端末。大会データの変更を一切受け付けない
+  viewRoom: string; // 編集する端末のみ。閲覧用の部屋（未設定なら空）
   setBoardMu: (id: string) => void;
   mutate: (fn: (d: Data) => void) => void;
   applySnapshot: (p: SavePayload) => void;
@@ -77,10 +79,14 @@ export const useStore = create<StoreState>()(
       syncStatus: 'off',
       syncRoom: '',
       syncMsg: '',
+      readOnly: false,
+      viewRoom: '',
       setBoardMu: (id) => set({ boardMu: id }),
 
       // ローカル優先: 手元に即反映し、同期中なら同じ操作を裏で送る
       mutate: (fn) => {
+        // 編集ボタンは画面側で隠しているが、漏れがあっても変更されないようここで止める
+        if (get().readOnly) return;
         set((s) => {
           const d = structuredClone(s.data);
           fn(d);
@@ -191,19 +197,34 @@ export const useStore = create<StoreState>()(
       /* ---------------- 端末間同期 ---------------- */
       enableSync: async (c) => {
         saveSyncConfig(c);
-        set({ syncRoom: c.room, syncStatus: 'connecting', syncMsg: '' });
+        const view = c.role === 'view';
+        set({
+          syncRoom: c.room, syncStatus: 'connecting', syncMsg: '',
+          readOnly: view, viewRoom: view ? '' : c.viewRoom ?? '',
+        });
         await startSync(c, {
           getLocal: () => get().data,
           adopt: (p) =>
             set((s) => ({ data: { ...defaultData(), ...normalizePayload(p), ai: s.data.ai } })),
           onStatus: (st, msg) => set({ syncStatus: st, syncMsg: msg || '' }),
+          onView: (room) => {
+            const cur = loadSyncConfig();
+            if (cur && cur.room === c.room) {
+              // 別の端末が閲覧用の合言葉を変えたら、この端末が覚えている合言葉は古い
+              saveSyncConfig({ ...cur, viewRoom: room, viewPass: cur.viewRoom === room ? cur.viewPass : undefined });
+            }
+            set({ viewRoom: room });
+          },
         });
       },
 
       disableSync: () => {
+        const wasViewer = get().readOnly;
         stopSync();
         saveSyncConfig(null);
-        set({ syncStatus: 'off', syncRoom: '', syncMsg: '' });
+        // 閲覧していた内容は借り物なので端末に残さない（APIキーは消さない）
+        if (wasViewer) set((s) => ({ data: { ...defaultData(), ai: s.data.ai }, boardMu: '__all' }));
+        set({ syncStatus: 'off', syncRoom: '', syncMsg: '', readOnly: false, viewRoom: '' });
       },
 
       // 起動時、保存済みの設定があれば自動で接続する

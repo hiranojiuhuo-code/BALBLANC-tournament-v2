@@ -22,6 +22,7 @@ const FILTERS: [string, string][] = [
 export default function MatchesPage() {
   const data = useStore((s) => s.data);
   const mutate = useStore((s) => s.mutate);
+  const readOnly = useStore((s) => s.readOnly);
   const [listMu, setListMu] = useState('all');
   const [filter, setFilter] = useState('all');
   const [editing, setEditing] = useState<string | null>(null); // match id
@@ -55,7 +56,9 @@ export default function MatchesPage() {
 
   return (
     <div>
-      <Button variant="primary" className="mb-3" onClick={() => setAdding(true)}>＋ 試合を追加</Button>
+      {!readOnly && (
+        <Button variant="primary" className="mb-3" onClick={() => setAdding(true)}>＋ 試合を追加</Button>
+      )}
 
       <ChipRow>
         <Chip on={listMu === 'all'} onClick={() => setListMu('all')}>全対抗戦</Chip>
@@ -84,6 +87,7 @@ export default function MatchesPage() {
             const bw = m.status === 'done' && m.scoreA != null && (m.scoreB as number) > (m.scoreA as number);
             return (
               <Card key={m.id} className="flex items-center gap-3 p-3">
+                {!readOnly && (
                 <div className="flex flex-col gap-1">
                   <button
                     type="button"
@@ -102,6 +106,7 @@ export default function MatchesPage() {
                     <IconDown width={14} height={14} />
                   </button>
                 </div>
+                )}
                 <div className="min-w-0 flex-1">
                   <div className="mb-1 flex flex-wrap items-center gap-2 text-[10.5px] font-bold uppercase tracking-wide text-mute">
                     {muLabel(data, mu)}
@@ -129,19 +134,21 @@ export default function MatchesPage() {
                     )}
                   </div>
                 </div>
+                {!readOnly && (
                 <div className="flex flex-col gap-1.5">
                   <Button size="sm" variant="ghost" onClick={() => setEditing(m.id)}>編集</Button>
                   {m.status === 'done' && (
                     <Button size="sm" variant="ghost" onClick={() => setScoreId(m.id)}>スコア</Button>
                   )}
                 </div>
+                )}
               </Card>
             );
           })}
         </div>
       )}
 
-      {(editing || adding) && (
+      {!readOnly && (editing || adding) && (
         <EditMatchModal
           key={editing || 'new'}
           matchId={editing}
@@ -151,7 +158,7 @@ export default function MatchesPage() {
           }}
         />
       )}
-      {scoreId && <ScoreDialog key={scoreId} matchId={scoreId} mode="edit" onClose={() => setScoreId(null)} />}
+      {!readOnly && scoreId && <ScoreDialog key={scoreId} matchId={scoreId} mode="edit" onClose={() => setScoreId(null)} />}
     </div>
   );
 }

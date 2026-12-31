@@ -9,4 +9,6 @@
  *
  * 例: 'https://xxxx-default-rtdb.asia-southeast1.firebasedatabase.app'
  */
-export const SYNC_DB_URL = 'https://balblanc-2026-default-rtdb.asia-southeast1.firebasedatabase.app';
+// 開発時は .env.development.local の NEXT_PUBLIC_SYNC_DB_URL で模擬サーバーに差し替えられる
+export const SYNC_DB_URL = process.env.NEXT_PUBLIC_SYNC_DB_URL
+  || 'https://balblanc-2026-default-rtdb.asia-southeast1.firebasedatabase.app';

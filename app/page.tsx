@@ -37,6 +37,7 @@ const MATCH_GROUPS: { key: GroupKey; label: string; test: (m: Match) => boolean 
 export default function BoardPage() {
   const data = useStore((s) => s.data);
   const mutate = useStore((s) => s.mutate);
+  const readOnly = useStore((s) => s.readOnly);
   const loadSample = useStore((s) => s.loadSample);
   const boardMuRaw = useStore((s) => s.boardMu);
   const setBoardMu = useStore((s) => s.setBoardMu);
@@ -199,6 +200,7 @@ export default function BoardPage() {
                       {elapsed != null ? `${elapsed}分` : '進行中'}
                     </Badge>
                     {/* 入れ間違いをその場で戻すための取り消し */}
+                    {!readOnly && (
                     <button
                       type="button"
                       aria-label={`コート${i + 1}の試合を取り消す`}
@@ -207,6 +209,7 @@ export default function BoardPage() {
                     >
                       ×
                     </button>
+                    )}
                   </div>
                 ) : (
                   <Badge variant="ready">空き</Badge>
@@ -215,13 +218,15 @@ export default function BoardPage() {
               {m ? (
                 <>
                   <MatchCard match={m} className="relative z-10" paces={paces} />
-                  <Button variant="done" className="relative z-10 w-full" onClick={() => setFinishId(m.id)}>
-                    試合終了・結果入力
-                  </Button>
+                  {!readOnly && (
+                    <Button variant="done" className="relative z-10 w-full" onClick={() => setFinishId(m.id)}>
+                      試合終了・結果入力
+                    </Button>
+                  )}
                 </>
               ) : (
                 <div className="relative z-10 flex min-h-16 flex-1 items-center justify-center rounded-xl border border-dashed border-line text-xs text-mute">
-                  下の試合から選択
+                  {readOnly ? '試合待ち' : '下の試合から選択'}
                 </div>
               )}
             </div>
@@ -233,11 +238,11 @@ export default function BoardPage() {
       <section className="mb-6">
         <SectionTitle>
           <span className="text-cyan">次の試合（{queue.length}）</span>
-          {queue.length > 0 && fc.length > 0 && <Pill>タップしてコートへ</Pill>}
+          {!readOnly && queue.length > 0 && fc.length > 0 && <Pill>タップしてコートへ</Pill>}
         </SectionTitle>
         {queue.length === 0 ? (
           <EmptyNote>
-            下の一覧から試合をタップし、「次の試合に入れる」で並べておけます
+            {readOnly ? 'まだ決まっていません' : '下の一覧から試合をタップし、「次の試合に入れる」で並べておけます'}
           </EmptyNote>
         ) : (
           <div className="grid grid-cols-2 gap-2 lg:grid-cols-3">
@@ -248,6 +253,7 @@ export default function BoardPage() {
                   <span className="absolute -left-1.5 -top-1.5 z-20 flex h-5 w-5 items-center justify-center rounded-full bg-cyan font-num text-[10px] font-extrabold text-[var(--on-accent)]">
                     {i + 1}
                   </span>
+                  {!readOnly && (
                   <button
                     type="button"
                     aria-label="待機から外す"
@@ -262,13 +268,14 @@ export default function BoardPage() {
                   >
                     ×
                   </button>
+                  )}
                   <MatchCard
                     match={m}
                     state={conf.length > 0 ? 'busy' : 'ready'}
                     compact
                     paces={paces}
                     conflicts={conf}
-                    onClick={() => setAssignId(m.id)}
+                    onClick={readOnly ? undefined : () => setAssignId(m.id)}
                   />
                 </div>
               );
@@ -380,7 +387,7 @@ export default function BoardPage() {
                 pace={matchPace(data, m, paces)}
                 paces={paces}
                 recommended={i < recCount}
-                onClick={() => setAssignId(m.id)}
+                onClick={readOnly ? undefined : () => setAssignId(m.id)}
               />
             ))}
           </div>
@@ -414,7 +421,7 @@ export default function BoardPage() {
                 compact
                 conflicts={conflictsOf(data, m, bstate)}
                 paces={paces}
-                onClick={() => setAssignId(m.id)}
+                onClick={readOnly ? undefined : () => setAssignId(m.id)}
               />
             ))}
           </div>
@@ -433,8 +440,8 @@ export default function BoardPage() {
           onClose={() => setCancelId(null)}
         />
       )}
-      {assignId && <AssignModal key={assignId} matchId={assignId} onClose={() => setAssignId(null)} />}
-      {finishId && <ScoreDialog key={finishId} matchId={finishId} mode="finish" onClose={() => setFinishId(null)} />}
+      {!readOnly && assignId && <AssignModal key={assignId} matchId={assignId} onClose={() => setAssignId(null)} />}
+      {!readOnly && finishId && <ScoreDialog key={finishId} matchId={finishId} mode="finish" onClose={() => setFinishId(null)} />}
     </div>
   );
 }

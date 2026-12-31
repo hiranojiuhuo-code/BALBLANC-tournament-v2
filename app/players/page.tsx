@@ -17,6 +17,7 @@ import { IconUsers } from '@/components/icons';
 export default function PlayersPage() {
   const data = useStore((s) => s.data);
   const mutate = useStore((s) => s.mutate);
+  const readOnly = useStore((s) => s.readOnly);
   const [editPlayer, setEditPlayer] = useState<{ id: string | null; teamId: string } | null>(null);
   const [renameTeam, setRenameTeam] = useState<Team | null>(null);
   const [delTeam, setDelTeam] = useState<Team | null>(null);
@@ -75,7 +76,7 @@ export default function PlayersPage() {
       )}
 
       <Banner className="mb-4">
-        選手の「編集」から名前・性別の修正と削除ができます。試合の出場者は「試合一覧」→編集 から設定します。
+        {!readOnly && '選手の「編集」から名前・性別の修正と削除ができます。試合の出場者は「試合一覧」→編集 から設定します。'}
         勝敗の括弧内は<span className="font-bold text-[var(--cat-m-text)]">ミックスの勝利数</span>です。
       </Banner>
 
@@ -90,8 +91,12 @@ export default function PlayersPage() {
                 <h3 className="min-w-0 flex-1 truncate font-display text-base font-extrabold" style={{ color: teamColor(data, t.id) }}>
                   {t.name}（{ps.length}名）
                 </h3>
-                <Button size="sm" variant="ghost" onClick={() => setRenameTeam(t)}>改名</Button>
-                <Button size="sm" variant="danger" onClick={() => setDelTeam(t)}>削除</Button>
+                {!readOnly && (
+                  <>
+                    <Button size="sm" variant="ghost" onClick={() => setRenameTeam(t)}>改名</Button>
+                    <Button size="sm" variant="danger" onClick={() => setDelTeam(t)}>削除</Button>
+                  </>
+                )}
               </div>
               {/* チーム名を圧迫しないよう、出場中の表示は行を分ける */}
               {liveN > 0 && (
@@ -143,17 +148,20 @@ export default function PlayersPage() {
                               <span className="text-mute">—</span>
                             )}
                           </td>
+                          {!readOnly && (
                           <td className="w-20 text-right">
                             <Button size="sm" variant="ghost" onClick={() => setEditPlayer({ id: p.id, teamId: t.id })}>
                               編集
                             </Button>
                           </td>
+                          )}
                         </tr>
                       );
                     })}
                   </tbody>
                 </table>
               )}
+              {!readOnly && (
               <div className="mt-3 flex flex-wrap gap-2">
                 <Button size="sm" variant="ghost" onClick={() => setEditPlayer({ id: null, teamId: t.id })}>
                   ＋ 選手を追加
@@ -162,16 +170,17 @@ export default function PlayersPage() {
                   まとめて追加
                 </Button>
               </div>
+              )}
             </Card>
           );
         })}
       </div>
 
-      <Button variant="ghost" className="mt-4" onClick={addTeam}>＋ チームを追加</Button>
+      {!readOnly && <Button variant="ghost" className="mt-4" onClick={addTeam}>＋ チームを追加</Button>}
 
-      {bulkTeam && <BulkAddModal key={bulkTeam} teamId={bulkTeam} onClose={() => setBulkTeam(null)} />}
+      {!readOnly && bulkTeam && <BulkAddModal key={bulkTeam} teamId={bulkTeam} onClose={() => setBulkTeam(null)} />}
 
-      {editPlayer && (
+      {!readOnly && editPlayer && (
         <EditPlayerModal
           key={editPlayer.id || 'new'}
           playerId={editPlayer.id}
@@ -179,7 +188,7 @@ export default function PlayersPage() {
           onClose={() => setEditPlayer(null)}
         />
       )}
-      {renameTeam && (
+      {!readOnly && renameTeam && (
         <Prompt
           title={`チーム名を変更（${renameTeam.name}）`}
           initial={renameTeam.name}
@@ -193,7 +202,7 @@ export default function PlayersPage() {
           onClose={() => setRenameTeam(null)}
         />
       )}
-      {delTeam && (
+      {!readOnly && delTeam && (
         <Confirm
           message={`「${delTeam.name}」を削除しますか？関連する対抗戦・試合も消えます。`}
           danger

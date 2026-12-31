@@ -5,11 +5,13 @@ import { useStore } from '@/lib/store';
 import { SYNC_DB_URL } from '@/lib/appConfig';
 import {
   MIN_PASS_LEN, joinLink, loadSyncConfig, normalizeDbUrl, normalizePass, peekRoom, roomFromPass,
+  viewRoomFromPass,
   type SyncConfig,
 } from '@/lib/sync';
 import { Banner, Card, SectionTitle } from './Card';
 import { Button } from './Button';
 import { SyncBadge } from './SyncBadge';
+import { ViewShare } from './ViewShare';
 import { Confirm, Prompt } from './Modal';
 import { toast } from './Toast';
 
@@ -33,6 +35,8 @@ export function SyncCard() {
   const msg = useStore((s) => s.syncMsg);
   const enableSync = useStore((s) => s.enableSync);
   const disableSync = useStore((s) => s.disableSync);
+  const readOnly = useStore((s) => s.readOnly);
+  const viewRoom = useStore((s) => s.viewRoom);
   const [cfg, setCfg] = useState<SyncConfig | null>(null);
   const [pass, setPass] = useState('');
   const [url, setUrl] = useState('');
@@ -52,7 +56,7 @@ export function SyncCard() {
     const c = loadSyncConfig();
     setCfg(c);
     if (c && c.dbUrl !== BUILTIN_URL) setUrl(c.dbUrl);
-  }, [status]);
+  }, [status, readOnly, viewRoom]);
 
   const dbUrl = normalizeDbUrl(url) || BUILTIN_URL;
 
@@ -61,7 +65,7 @@ export function SyncCard() {
     await enableSync(c);
     setBusy(false);
     setPass('');
-    toast(created ? 'この端末のデータで同期を始めました' : '同期に参加しました');
+    toast(c.role === 'view' ? '閲覧専用で参加しました' : created ? 'この端末のデータで同期を始めました' : '同期に参加しました');
   }
 
   async function start() {
@@ -73,8 +77,14 @@ export function SyncCard() {
 
     setBusy(true);
     try {
-      const c: SyncConfig = code ? { dbUrl, room: code } : { dbUrl, room: await roomFromPass(p), pass: p };
-      const found = await peekRoom(c);
+      let c: SyncConfig = code ? { dbUrl, room: code } : { dbUrl, room: await roomFromPass(p), pass: p };
+      let found = await peekRoom(c);
+      if (!found && !code) {
+        // 閲覧用の合言葉をここに入れた場合に、空の編集用の部屋を新しく作ってしまわないようにする
+        const v: SyncConfig = { dbUrl, room: await viewRoomFromPass(p), pass: p, role: 'view' };
+        const vf = await peekRoom(v);
+        if (vf) { c = v; found = vf; }
+      }
       const d = useStore.getState().data;
       const hasLocal = d.players.length > 0 || d.matches.length > 0;
       // 既にある部屋に入ると手元のデータは部屋の内容に置き換わる。黙って消さない
@@ -100,17 +110,33 @@ export function SyncCard() {
         <SyncBadge className="ml-auto" />
       </SectionTitle>
 
-      {on && cfg ? (
+      {readOnly && cfg ? (
+        <>
+          <Banner variant={status === 'error' ? 'danger' : 'info'} className="mb-3">
+            {status === 'error'
+              ? msg || '接続できませんでした。'
+              : status === 'offline'
+                ? 'いま接続できていません。最後に受け取った内容を表示しています。'
+                : '閲覧専用で参加しています。進行は自動で更新されます。'}
+          </Banner>
+          <Button variant="ghost" onClick={() => { disableSync(); toast('閲覧をやめました'); }}>
+            閲覧をやめる
+          </Button>
+          <p className="mb-0 mt-2.5 text-xs leading-relaxed text-mute">
+            編集に切り替えるときは、閲覧をやめてから、編集用の合言葉で参加し直してください。
+          </p>
+        </>
+      ) : on && cfg ? (
         <>
           <Banner variant="info" className="mb-3">
-            {status === 'online' && '同じ合言葉の端末すべてが同じ進行を見ています。変更は自動で反映されます。'}
+            {status === 'online' && '編集用の合言葉の端末すべてが、同じ進行を操作できます。変更は自動で反映されます。'}
             {status === 'connecting' && '接続しています…'}
             {status === 'offline' && 'いま接続できていません。操作はこの端末に残り、つながり次第まとめて送られます。'}
           </Banner>
 
           {cfg.pass ? (
             <div className="mb-3">
-              <label className="mb-1 block text-xs font-bold text-mute">合言葉</label>
+              <label className="mb-1 block text-xs font-bold text-mute">編集用の合言葉</label>
               <div className="flex items-center gap-2">
                 <div className="min-w-0 flex-1 break-all rounded-xl border border-line bg-panel2 px-3 py-2 text-sm font-extrabold">
                   {showPass ? cfg.pass : '•'.repeat(Math.min(cfg.pass.length, 12))}
@@ -120,7 +146,7 @@ export function SyncCard() {
                 </Button>
               </div>
               <p className="mb-0 mt-1.5 text-[11px] leading-relaxed text-mute">
-                他の端末では、設定の「端末間の同期」に<b>同じ合言葉を入れるだけ</b>で参加できます。
+                他の端末では、設定の「端末間の同期」に<b>同じ合言葉を入れるだけ</b>で参加でき、編集もできます。
               </p>
             </div>
           ) : (
@@ -133,17 +159,18 @@ export function SyncCard() {
           )}
 
           <div className="flex flex-wrap gap-2">
-            <Button variant="primary" onClick={() => copy(joinLink(cfg), '参加リンクをコピーしました')}>
-              参加リンクをコピー
+            <Button variant="primary" onClick={() => copy(joinLink(cfg), '編集用リンクをコピーしました')}>
+              編集用リンクをコピー
             </Button>
             <Button variant="ghost" onClick={() => { disableSync(); toast('同期を停止しました'); }}>
               同期を停止
             </Button>
           </div>
           <p className="mb-0 mt-2.5 text-xs leading-relaxed text-mute">
-            参加リンクを送る方法でも参加できます（開くだけで同じ部屋に入ります）。
-            合言葉とリンクは、関係者以外には共有しないでください。
+            編集用の合言葉とリンクは、試合を操作してよい人にだけ渡してください。
           </p>
+
+          <ViewShare cfg={cfg} onCopy={copy} onChanged={() => setCfg(loadSyncConfig())} />
         </>
       ) : (
         <>
@@ -167,7 +194,7 @@ export function SyncCard() {
               onKeyDown={(e) => { if (e.key === 'Enter') void start(); }}
             />
             <p className="mb-0 mt-1.5 text-[11px] leading-relaxed text-mute">
-              合言葉を知っている人は誰でも参加できます。大会名だけのような、当てられやすいものは避けてください。
+              これは編集用の合言葉です。知っている人は誰でも編集できます。見るだけの人に渡す合言葉は、同期を始めたあとに別に決められます。大会名だけのような、当てられやすいものは避けてください。
             </p>
           </div>
 
@@ -246,7 +273,12 @@ export function SyncCard() {
 
       {ask && (
         <Confirm
-          message={`この合言葉の部屋には、すでにデータがあります（チーム${ask.teams}・試合${ask.matches}）。\n参加すると、この端末のデータは部屋の内容に置き換わります。`}
+          message={
+            (ask.c.role === 'view'
+              ? `これは閲覧用の合言葉です（チーム${ask.teams}・試合${ask.matches}）。\n参加すると、この端末では編集できなくなり、`
+              : `この合言葉の部屋には、すでにデータがあります（チーム${ask.teams}・試合${ask.matches}）。\n参加すると、`)
+            + 'この端末のデータは部屋の内容に置き換わります。'
+          }
           danger
           onOk={() => { const c = ask.c; setAsk(null); void connect(c, false); }}
           onClose={() => setAsk(null)}

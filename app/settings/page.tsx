@@ -35,6 +35,7 @@ const PROVIDER_HELP: Record<Provider, React.ReactNode> = {
 export default function SettingsPage() {
   const data = useStore((s) => s.data);
   const mutate = useStore((s) => s.mutate);
+  const readOnly = useStore((s) => s.readOnly);
   const resetAll = useStore((s) => s.resetAll);
   const resetStatus = useStore((s) => s.resetStatus);
   const loadSample = useStore((s) => s.loadSample);
@@ -86,6 +87,15 @@ export default function SettingsPage() {
     (navigator.clipboard ? navigator.clipboard.writeText(u) : Promise.reject())
       .then(() => toast('リンクをコピーしました'))
       .catch(() => setLinkPrompt(u));
+  }
+
+  if (readOnly) {
+    return (
+      <div className="flex max-w-lg flex-col gap-4">
+        <SyncCard />
+        <InstallCard />
+      </div>
+    );
   }
 
   return (
