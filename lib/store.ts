@@ -1,11 +1,12 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
-import type { BuiltMatchup, Data, MatchGender, SavePayload, SaveSlot } from './types';
+import type { AiConfig, BuiltMatchup, Data, MatchGender, SavePayload, SaveSlot } from './types';
 import { defaultData, muId, muById, normalizePayload, sampleData, syncMatchups, uid } from './logic';
 import {
-  loadSyncConfig, pushMutation, saveSyncConfig, startSync, stopSync,
+  loadSyncConfig, pushMutation, saveSyncConfig, setAiBox, startSync, stopSync,
   type SyncConfig, type SyncStatus,
 } from './sync';
+import { openText, sealText } from './crypto';
 
 export const LS_KEY = 'tennis_taikousen_v3';
 export const LS_SAVES = 'tennis_taikousen_saves_v3';
@@ -47,6 +48,8 @@ interface StoreState {
   syncMsg: string;
   readOnly: boolean; // 閲覧用で参加している端末。大会データの変更を一切受け付けない
   viewRoom: string; // 編集する端末のみ。閲覧用の部屋（未設定なら空）
+  aiShared: boolean; // 編集用の合言葉でAPIキーを共有中
+  aiBorrowed: boolean; // この端末のAPIキーは共有で受け取ったもの
   setBoardMu: (id: string) => void;
   mutate: (fn: (d: Data) => void) => void;
   applySnapshot: (p: SavePayload) => void;
@@ -54,9 +57,29 @@ interface StoreState {
   resetAll: () => void;
   resetStatus: () => void;
   loadSample: () => void;
+  saveAi: (ai: AiConfig) => Promise<void>;
+  shareAi: () => Promise<void>;
+  unshareAi: () => Promise<void>;
   enableSync: (c: SyncConfig) => Promise<void>;
   disableSync: () => void;
   initSync: () => void;
+}
+
+// 共有で最後に受け取った中身。自分のキーが共有元かどうかの判断に使う（保存はしない）
+let sharedAi: AiConfig | null = null;
+let aiSeq = 0;
+
+async function openAi(pass: string, box: string): Promise<AiConfig | null> {
+  const text = await openText(pass, box);
+  if (!text) return null;
+  try {
+    const v = JSON.parse(text) as AiConfig;
+    return ['gemini', 'claude', 'openai'].includes(v.provider) && v.key && typeof v.key === 'string'
+      ? { provider: v.provider, key: v.key, model: String(v.model || '') }
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 // 全データを置き換える操作も「変更関数」として表現する。こうしておくと
@@ -81,6 +104,8 @@ export const useStore = create<StoreState>()(
       syncMsg: '',
       readOnly: false,
       viewRoom: '',
+      aiShared: false,
+      aiBorrowed: false,
       setBoardMu: (id) => set({ boardMu: id }),
 
       // ローカル優先: 手元に即反映し、同期中なら同じ操作を裏で送る
@@ -194,13 +219,55 @@ export const useStore = create<StoreState>()(
         set({ boardMu: '__all' });
       },
 
+      /* ---------------- AIの設定とその共有 ---------------- */
+      saveAi: async (ai) => {
+        if (get().readOnly) return;
+        const next: AiConfig = { ...ai, key: ai.key.trim(), model: ai.model.trim() };
+        const { data, aiShared, aiBorrowed } = get();
+        // 共有元の端末で変えたら、配っている中身も合わせて変える
+        const source = aiShared && !aiBorrowed && !!sharedAi && sharedAi.key === data.ai.key;
+        const keyChanged = next.key !== data.ai.key;
+        set((s) => ({ data: { ...s.data, ai: next } }));
+        if (aiBorrowed && keyChanged) {
+          const cur = loadSyncConfig();
+          if (cur) saveSyncConfig({ ...cur, aiBorrowed: false });
+          set({ aiBorrowed: false });
+        }
+        if (source) {
+          await (next.key ? get().shareAi() : get().unshareAi());
+        } else if (!next.key && aiShared && sharedAi) {
+          // 自分のキーを消したら、共有されているキーに切り替える
+          const lent = sharedAi;
+          const cur = loadSyncConfig();
+          if (cur) saveSyncConfig({ ...cur, aiBorrowed: true });
+          set((s) => ({ data: { ...s.data, ai: lent }, aiBorrowed: true }));
+        }
+      },
+
+      shareAi: async () => {
+        const pass = loadSyncConfig()?.pass;
+        const { ai } = get().data;
+        if (!pass || !ai.key) throw new Error('合言葉とAPIキーの両方が必要です');
+        await setAiBox(await sealText(pass, JSON.stringify({ provider: ai.provider, key: ai.key, model: ai.model })));
+      },
+
+      unshareAi: () => setAiBox(''),
+
       /* ---------------- 端末間同期 ---------------- */
       enableSync: async (c) => {
+        const prev = loadSyncConfig();
+        // 前の部屋で借りていたキーを、別の部屋へ持ち越さない
+        if (prev?.aiBorrowed && prev.room !== c.room) {
+          set((s) => ({ data: { ...s.data, ai: { ...s.data.ai, key: '' } } }));
+        }
+        sharedAi = null;
+        aiSeq++;
         saveSyncConfig(c);
         const view = c.role === 'view';
         set({
           syncRoom: c.room, syncStatus: 'connecting', syncMsg: '',
           readOnly: view, viewRoom: view ? '' : c.viewRoom ?? '',
+          aiShared: !!c.aiBox, aiBorrowed: !!c.aiBorrowed,
         });
         await startSync(c, {
           getLocal: () => get().data,
@@ -215,16 +282,39 @@ export const useStore = create<StoreState>()(
             }
             set({ viewRoom: room });
           },
+          onAiBox: async (box) => {
+            const my = ++aiSeq;
+            const opened = box && c.pass ? await openAi(c.pass, box) : null;
+            const cur = loadSyncConfig();
+            if (my !== aiSeq || !cur || cur.room !== c.room) return; // 待つ間に状況が変わった
+            sharedAi = opened;
+            let borrowed = !!cur.aiBorrowed;
+            const { ai } = get().data;
+            // 自分でキーを入れている端末のキーは上書きしない
+            if (opened && (!ai.key || (borrowed && cur.aiBox !== box))) {
+              set((s) => ({ data: { ...s.data, ai: opened } }));
+              borrowed = true;
+            } else if (!box && borrowed) {
+              set((s) => ({ data: { ...s.data, ai: { ...s.data.ai, key: '' } } }));
+              borrowed = false;
+            }
+            saveSyncConfig({ ...cur, aiBox: box, aiBorrowed: borrowed });
+            set({ aiShared: !!box, aiBorrowed: borrowed });
+          },
         });
       },
 
       disableSync: () => {
-        const wasViewer = get().readOnly;
+        const { readOnly: wasViewer, aiBorrowed } = get();
         stopSync();
         saveSyncConfig(null);
+        sharedAi = null;
+        aiSeq++;
+        // 借りていたキーは返す。自分で入れたキーはそのまま残る
+        if (aiBorrowed) set((s) => ({ data: { ...s.data, ai: { ...s.data.ai, key: '' } } }));
         // 閲覧していた内容は借り物なので端末に残さない（APIキーは消さない）
         if (wasViewer) set((s) => ({ data: { ...defaultData(), ai: s.data.ai }, boardMu: '__all' }));
-        set({ syncStatus: 'off', syncRoom: '', syncMsg: '', readOnly: false, viewRoom: '' });
+        set({ syncStatus: 'off', syncRoom: '', syncMsg: '', readOnly: false, viewRoom: '', aiShared: false, aiBorrowed: false });
       },
 
       // 起動時、保存済みの設定があれば自動で接続する

@@ -99,14 +99,11 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         const q = new URLSearchParams(hash.slice(1));
         const k = q.get('k');
         if (k) {
-          useStore.getState().mutate((d) => {
-            // 共有リンク経由だと末尾に空白や改行が紛れ込むことがある。残すとGoogleに401で弾かれる
-            d.ai.key = k.trim();
-            const p = q.get('p');
-            if (p) d.ai.provider = p as Provider;
-            const m = q.get('m');
-            if (m) d.ai.model = m.trim();
-          });
+          const { data: { ai }, saveAi } = useStore.getState();
+          // 末尾に紛れ込んだ空白や改行は saveAi が落とす。残すとGoogleに401で弾かれる
+          void saveAi({
+            key: k, provider: (q.get('p') as Provider) || ai.provider, model: q.get('m') || ai.model,
+          }).catch(() => { /* 共有の更新だけ失敗。この端末のキーは入っている */ });
           history.replaceState(null, '', location.pathname + location.search); // キーをURLから消す
           setTimeout(() => toast('APIキーを設定しました'), 400);
         }

@@ -7,7 +7,9 @@ import { sha256hex } from './crypto';
 /*
  * 端末間同期。Firebase Realtime Database の REST + SSE を直接叩く（SDK不要）。
  *
- * - 同期するのは snapshot() の中身だけ。AIのAPIキーは端末内に留めて送らない。
+ * - 同期するのは snapshot() の中身だけ。AIのAPIキーは大会データには混ぜない。
+ *   共有を選んだときだけ、合言葉で暗号化したもの(aiBox)を編集用の部屋に置く。
+ *   閲覧用の写しには入れない。
  * - ローカル優先: 変更は即座に手元へ反映し、送信は裏で行う（電波が悪くても操作できる）。
  * - 競合はETagの if-match で検出し、最新を取り直してから同じ操作をやり直す。
  *   これにより「2人が別々のコートに試合を入れた」ような操作が消えない。
@@ -31,6 +33,8 @@ export interface SyncConfig {
   role?: SyncRole; // 省略時は edit（以前の版で保存された設定）
   viewRoom?: string; // 編集する端末だけが持つ。閲覧用の写しの置き場所
   viewPass?: string;
+  aiBox?: string; // 最後に見た、共有中のAPIキー（暗号文）
+  aiBorrowed?: boolean; // この端末のAPIキーは共有で受け取ったもの
 }
 
 const LS_SYNC = 'tennis_sync_v1';
@@ -118,6 +122,7 @@ interface RoomDoc {
   payload: SavePayload;
   // 閲覧用の部屋。編集用の部屋にだけ書く。''は「閲覧用を止めた」、無しは「以前の版が書いた＝不明」
   viewRoom?: string;
+  aiBox?: string; // 暗号化したAI設定。''は「共有を止めた」、無しは「未設定、または以前の版が書いた」
 }
 
 const newEpoch = () => Math.random().toString(36).slice(2, 10);
@@ -127,6 +132,7 @@ interface Hooks {
   adopt: (p: SavePayload) => void;
   onStatus: (s: SyncStatus, msg?: string) => void;
   onView: (room: string) => void; // 閲覧用の部屋が決まった/変わった/止まった
+  onAiBox: (box: string) => void; // 共有中のAPIキーを確認した/変わった/止まった
 }
 
 /* ---------------- モジュール内の状態 ---------------- */
@@ -145,6 +151,8 @@ let lastEventAt = 0; // ストリームから最後に何か届いた時刻
 let wakeBound = false;
 let session = 0; // 接続し直すたびに増やす。前の部屋あての処理が次の部屋に混ざるのを防ぐ
 let viewRoom = '';
+let aiBox: string | undefined;
+let aiSeen = false; // 接続してから一度でも知らせたか
 let lastDoc: RoomDoc | null = null; // 編集用の部屋の、手元で確認できている最新
 let mirroring = false;
 let mirroredKey = ''; // 閲覧用に写し終えた版
@@ -188,6 +196,11 @@ function take(doc: RoomDoc) {
     if (doc.viewRoom !== undefined && doc.viewRoom !== viewRoom) {
       viewRoom = doc.viewRoom;
       hooks?.onView(viewRoom);
+    }
+    if (doc.aiBox !== undefined && (!aiSeen || doc.aiBox !== aiBox)) {
+      aiSeen = true;
+      aiBox = doc.aiBox;
+      hooks?.onAiBox(aiBox);
     }
   }
   hooks?.adopt(doc.payload);
@@ -249,6 +262,7 @@ async function flush(): Promise<void> {
         by: deviceId,
         payload: snapshot(base),
         viewRoom: doc?.viewRoom ?? viewRoom,
+        aiBox: doc?.aiBox ?? aiBox,
       };
       const ok = await putDoc(body, etag);
       if (my !== session) return;
@@ -380,6 +394,7 @@ export async function startSync(c: SyncConfig, h: Hooks): Promise<void> {
   hooks = h;
   etagSupported = true;
   viewRoom = c.role === 'view' ? '' : c.viewRoom ?? '';
+  aiBox = c.role === 'view' ? undefined : c.aiBox;
   setStatus('connecting');
   try {
     const { etag, doc } = await getDoc();
@@ -391,7 +406,7 @@ export async function startSync(c: SyncConfig, h: Hooks): Promise<void> {
     } else {
       const body: RoomDoc = {
         rev: 1, epoch: newEpoch(), updatedAt: Date.now(), by: deviceId,
-        payload: snapshot(h.getLocal()), viewRoom,
+        payload: snapshot(h.getLocal()), viewRoom, aiBox,
       };
       const ok = await putDoc(body, etag);
       if (my !== session) return;
@@ -424,9 +439,32 @@ export function stopSync(): void {
   localRev = 0;
   localEpoch = undefined;
   viewRoom = '';
+  aiBox = undefined;
+  aiSeen = false;
   lastDoc = null;
   mirroring = false;
   mirroredKey = '';
+}
+
+// 大会データ以外の項目を編集用の部屋に書く。書く前の内容を返す
+async function updateDoc(patch: Pick<RoomDoc, 'viewRoom' | 'aiBox'>): Promise<RoomDoc> {
+  if (!cfg || !hooks || isViewer()) throw new Error('同期していません');
+  const my = session;
+  const c = cfg;
+  const gone = () => { if (my !== session) throw new Error('同期が止まりました'); };
+  for (let i = 0; i < 6; i++) {
+    const { etag, doc } = await getDoc(c);
+    gone();
+    if (!doc?.payload) throw new Error('部屋が見つかりません');
+    const body: RoomDoc = { ...doc, ...patch, rev: doc.rev + 1, updatedAt: Date.now(), by: deviceId };
+    const ok = await putDoc(body, etag, c);
+    gone();
+    if (!ok) continue;
+    // 未送信の操作があるときは、このあとの flush が最新に載せ直して取り込む
+    if (pending.length === 0 && !flushing) take(body);
+    return doc;
+  }
+  throw new Error('他の端末の操作と重なりました。もう一度お試しください');
 }
 
 /*
@@ -435,33 +473,24 @@ export function stopSync(): void {
  * 前の閲覧用の部屋は消す。前の合言葉やリンクでは、以後の進行は見られない。
  */
 export async function setViewRoom(next: string): Promise<void> {
-  if (!cfg || !hooks || isViewer()) throw new Error('同期していません');
-  const my = session;
-  const c = cfg;
-  const gone = () => { if (my !== session) throw new Error('同期が止まりました'); };
-  let old = '';
-  let done = false;
-  for (let i = 0; i < 6 && !done; i++) {
-    const { etag, doc } = await getDoc(c);
-    gone();
-    if (!doc?.payload) throw new Error('部屋が見つかりません');
-    old = doc.viewRoom ?? viewRoom;
-    const body: RoomDoc = { ...doc, rev: doc.rev + 1, updatedAt: Date.now(), by: deviceId, viewRoom: next };
-    done = await putDoc(body, etag, c);
-    gone();
-    if (!done) continue;
+  const dbUrl = cfg?.dbUrl ?? '';
+  const known = viewRoom;
+  const old = (await updateDoc({ viewRoom: next })).viewRoom ?? known;
+  if (viewRoom !== next) {
     viewRoom = next;
     hooks?.onView(next);
-    // 未送信の操作があるときは、このあとの flush が最新に載せ直して取り込む
-    if (pending.length === 0 && !flushing) take(body);
   }
-  if (!done) throw new Error('他の端末の操作と重なりました。もう一度お試しください');
   await mirror();
   if (old && old !== next) {
     // 写しを消すだけなので、失敗しても編集用のデータには影響しない
-    const res = await fetch(roomUrl({ dbUrl: c.dbUrl, room: old }), { method: 'DELETE' }).catch(() => null);
+    const res = await fetch(roomUrl({ dbUrl, room: old }), { method: 'DELETE' }).catch(() => null);
     if (!res?.ok) throw new Error('設定は変わりましたが、前の閲覧用データを消せませんでした');
   }
+}
+
+// 暗号化したAI設定を編集する端末に配る（''で停止）
+export async function setAiBox(box: string): Promise<void> {
+  await updateDoc({ aiBox: box });
 }
 
 export function isSyncActive(): boolean {

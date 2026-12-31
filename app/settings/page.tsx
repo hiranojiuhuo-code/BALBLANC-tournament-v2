@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useStore } from '@/lib/store';
 import { ensureMatchup, muLabel, syncMatchups, teamColor } from '@/lib/logic';
 import { DEFAULT_MODELS } from '@/lib/vision';
@@ -9,6 +9,7 @@ import { Banner, Card, SectionTitle } from '@/components/Card';
 import { Button } from '@/components/Button';
 import { CountStepper } from '@/components/Stepper';
 import { SyncCard } from '@/components/SyncCard';
+import { AiShare } from '@/components/AiShare';
 import { InstallCard } from '@/components/InstallCard';
 import { Confirm, Prompt } from '@/components/Modal';
 import { toast } from '@/components/Toast';
@@ -43,6 +44,9 @@ export default function SettingsPage() {
   const [title, setTitle] = useState(data.title);
   const [courts, setCourts] = useState(data.courtCount);
   const [ai, setAi] = useState({ ...data.ai });
+  const storeAi = useStore((s) => s.saveAi);
+  const aiBorrowed = useStore((s) => s.aiBorrowed);
+  const [ownKey, setOwnKey] = useState(false); // 共有のキーをやめて自分のキーを入れようとしている
   const [muA, setMuA] = useState(data.teams[0]?.id ?? '');
   const [muB, setMuB] = useState(data.teams[1]?.id ?? '');
   const [confirmState, setConfirmState] = useState<{ msg: string; danger?: boolean; ok: () => void } | null>(null);
@@ -69,13 +73,19 @@ export default function SettingsPage() {
     toast('対抗戦を追加しました');
   }
 
-  function saveAi() {
-    mutate((d) => {
-      d.ai.provider = ai.provider;
-      d.ai.key = ai.key.trim();
-      d.ai.model = ai.model.trim();
-    });
-    toast('保存しました');
+  // 開いている間に共有のキーが届いたり止まったりしたら、入力欄も合わせる
+  const { provider, key, model } = data.ai;
+  useEffect(() => { setAi({ provider, key, model }); }, [provider, key, model]);
+
+  async function saveAi() {
+    if (ownKey && !ai.key.trim()) { toast('APIキーを貼り付けてください'); return; }
+    try {
+      await storeAi(ai);
+      toast('保存しました');
+    } catch {
+      toast('この端末には保存しました（共有の更新は失敗）');
+    }
+    setOwnKey(false);
   }
 
   function copySetupLink() {
@@ -160,6 +170,17 @@ export default function SettingsPage() {
 
       <Card>
         <SectionTitle>写真取り込み（AI画像認識）</SectionTitle>
+        {aiBorrowed && !ownKey ? (
+          <>
+            <Banner variant="info" className="mb-3">
+              共有されたAPIキーを使っています。このまま写真を取り込めます。設定は要りません。
+            </Banner>
+            <Button variant="ghost" onClick={() => { setOwnKey(true); setAi((v) => ({ ...v, key: '' })); }}>
+              自分のAPIキーを使う
+            </Button>
+          </>
+        ) : (
+          <>
         <div className="mb-3">
           <label className="mb-1 block text-xs font-bold text-mute">使用するAI</label>
           <select
@@ -176,7 +197,7 @@ export default function SettingsPage() {
           </select>
         </div>
         <div className="mb-3">
-          <label className="mb-1 block text-xs font-bold text-mute">APIキー（この端末内のみに保存）</label>
+          <label className="mb-1 block text-xs font-bold text-mute">APIキー（この端末に保存されます）</label>
           <input
             type="text"
             className="input"
@@ -198,15 +219,18 @@ export default function SettingsPage() {
         <div className="flex justify-end">
           <Button variant="primary" onClick={saveAi}>保存</Button>
         </div>
-        {data.ai.key && (
+        <AiShare />
+        {data.ai.key && !aiBorrowed && (
           <>
             <hr className="my-4 border-line" />
-            <label className="block text-xs font-bold text-mute">他の端末への引き継ぎ</label>
+            <label className="block text-xs font-bold text-mute">リンクで1台ずつ引き継ぐ</label>
             <p className="mb-2.5 mt-1.5 text-xs leading-relaxed text-mute">
               下のボタンでコピーしたリンクを他の端末（スマホ等）で開くと、APIキーが自動で設定されます。
               <b className="text-warn">キーが含まれるので、運営メンバー以外に送らないでください。</b>
             </p>
             <Button variant="ghost" onClick={copySetupLink}>設定リンクをコピー</Button>
+          </>
+        )}
           </>
         )}
       </Card>

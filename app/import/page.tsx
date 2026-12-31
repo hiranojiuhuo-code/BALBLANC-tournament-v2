@@ -56,7 +56,7 @@ function BuiltTables({ built }: { built: BuiltMatchup[] }) {
 
 export default function ImportPage() {
   const data = useStore((s) => s.data);
-  const mutate = useStore((s) => s.mutate);
+  const saveAi = useStore((s) => s.saveAi);
   const applyExtraction = useStore((s) => s.applyExtraction);
   const setBoardMu = useStore((s) => s.setBoardMu);
   const router = useRouter();
@@ -144,7 +144,7 @@ export default function ImportPage() {
   function applyModelFix() {
     const m = fixModel;
     if (!m) return;
-    mutate((d) => { d.ai.model = m; });
+    void saveAi({ ...data.ai, model: m }).catch(() => { /* 配り直せなくてもこの端末では使える */ });
     void run(m);
   }
 
@@ -210,6 +210,7 @@ export default function ImportPage() {
       {!data.ai.key ? (
         <Banner variant="warn" className="mb-4">
           先に「設定」画面で AI（Gemini無料枠など）の APIキーを登録してください。
+          キーを共有している端末があれば、編集用の合言葉で同期を始めるだけでも使えるようになります。
           <div className="mt-2"><Button size="sm" variant="primary" href="/settings">設定を開く</Button></div>
         </Banner>
       ) : (
